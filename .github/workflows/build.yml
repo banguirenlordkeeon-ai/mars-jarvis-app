@@ -1,10 +1,32 @@
 name: Build APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Signing key
+        run: |
+          if [ ${#SIGNING_PASSWORD} -lt 16 ]; then echo "::error::SIGNING_PASSWORD needs 16+ characters"; exit 1; fi
+          if [ -f signing.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in signing.enc -out jarvis.keystore -pass env:SIGNING_PASSWORD
+          else
+            keytool -genkeypair -keystore jarvis.keystore -storepass:env SIGNING_PASSWORD -alias jarvis -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mars Jarvis"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in jarvis.keystore -out signing.enc -pass env:SIGNING_PASSWORD
+            git config user.name github-actions
+            git config user.email actions@github.com
+            git add signing.enc
+            git commit -m "Add encrypted signing key"
+            git push
+          fi
       - name: Create app files
         run: |
           mkdir -p app/src/main/java/com/mars/jarvis
@@ -23,19 +45,28 @@ jobs:
                   applicationId 'com.mars.jarvis'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '2') as int)
+                  versionName '2.0'
+              }
+              signingConfigs {
+                  debug {
+                      storeFile rootProject.file('jarvis.keystore')
+                      storePassword System.getenv('SIGNING_PASSWORD')
+                      keyAlias 'jarvis'
+                      keyPassword System.getenv('SIGNING_PASSWORD')
+                  }
               }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
               <queries>
                   <intent><action android:name="android.speech.RecognitionService"/></intent>
                   <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
               </queries>
-              <application android:label="Mars Jarvis" android:theme="@android:style/Theme.Material.NoActionBar">
+              <application android:label="Mars Jarvis" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -49,44 +80,91 @@ jobs:
           package com.mars.jarvis;
 
           import android.app.Activity;
-          import android.content.Intent;
+          import android.content.*;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
           import android.os.Bundle;
           import android.speech.*;
           import android.speech.tts.TextToSpeech;
-          import android.view.Gravity;
+          import android.text.InputType;
+          import android.view.*;
           import android.widget.*;
+          import java.io.*;
+          import java.net.*;
           import java.text.DateFormat;
           import java.util.*;
+          import org.json.*;
 
           public class MainActivity extends Activity {
               private TextView text;
               private SpeechRecognizer ears;
               private TextToSpeech voice;
+              private SharedPreferences prefs;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
+                  prefs = getSharedPreferences("jarvis", MODE_PRIVATE);
                   LinearLayout page = new LinearLayout(this);
                   page.setOrientation(LinearLayout.VERTICAL);
-                  page.setGravity(Gravity.CENTER);
-                  page.setPadding(48, 48, 48, 48);
+                  page.setGravity(Gravity.CENTER_HORIZONTAL);
+                  page.setPadding(48, 96, 48, 48);
+                  page.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                      new int[]{Color.rgb(90, 31, 22), Color.rgb(18, 10, 16)}));
+
+                  View orb = new View(this);
+                  GradientDrawable glow = new GradientDrawable();
+                  glow.setShape(GradientDrawable.OVAL);
+                  glow.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+                  glow.setGradientRadius(220);
+                  glow.setColors(new int[]{Color.rgb(255, 208, 168), Color.rgb(255, 107, 61), Color.TRANSPARENT});
+                  orb.setBackground(glow);
+                  page.addView(orb, new LinearLayout.LayoutParams(440, 440));
+
                   text = new TextView(this);
-                  text.setTextSize(22);
+                  text.setTextSize(19);
+                  text.setTextColor(Color.WHITE);
                   text.setGravity(Gravity.CENTER);
-                  text.setText("Mars Jarvis");
+                  text.setText("Mars Jarvis online");
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(text);
+                  page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  EditText key = new EditText(this);
+                  key.setHint("Gemini API key");
+                  key.setTextColor(Color.WHITE);
+                  key.setHintTextColor(Color.LTGRAY);
+                  key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  Button save = new Button(this);
+                  save.setText("Save key");
                   Button talk = new Button(this);
                   talk.setText("Tap to talk");
-                  page.addView(text);
-                  page.addView(talk);
+                  page.addView(key, new LinearLayout.LayoutParams(-1, -2));
+                  page.addView(save, new LinearLayout.LayoutParams(-1, -2));
+                  page.addView(talk, new LinearLayout.LayoutParams(-1, -2));
                   setContentView(page);
 
-                  voice = new TextToSpeech(this, status -> {});
+                  if (prefs.contains("key")) { key.setVisibility(View.GONE); save.setText("Change key"); }
+                  save.setOnClickListener(v -> {
+                      if (key.getVisibility() == View.GONE) { key.setVisibility(View.VISIBLE); save.setText("Save key"); return; }
+                      String value = key.getText().toString().trim();
+                      if (value.isEmpty()) return;
+                      prefs.edit().putString("key", value).apply();
+                      key.setText("");
+                      key.setVisibility(View.GONE);
+                      save.setText("Change key");
+                      text.setText("Key saved");
+                  });
+
+                  voice = new TextToSpeech(this, status -> {
+                      if (status == TextToSpeech.SUCCESS) { voice.setLanguage(Locale.UK); voice.setPitch(0.7f); }
+                  });
                   ears = SpeechRecognizer.createSpeechRecognizer(this);
                   ears.setRecognitionListener(new RecognitionListener() {
                       public void onReadyForSpeech(Bundle b) { text.setText("Listening..."); }
                       public void onResults(Bundle b) {
                           ArrayList<String> words = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                          if (words != null && !words.isEmpty()) answer(words.get(0));
+                          if (words != null && !words.isEmpty()) hear(words.get(0));
                       }
                       public void onError(int code) { text.setText("I didn't catch that (error " + code + ")"); }
                       public void onBeginningOfSpeech() {}
@@ -109,12 +187,54 @@ jobs:
                   });
               }
 
-              private void answer(String said) {
-                  String reply = said.toLowerCase().contains("time")
-                      ? "It is " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date())
-                      : "You said: " + said;
+              private void say(String reply) {
                   text.setText(reply);
                   voice.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "reply");
+              }
+
+              private void hear(String said) {
+                  String low = said.toLowerCase();
+                  if (low.contains("what time is it") || low.contains("what's the time") || low.contains("what is the time")) {
+                      say("It is " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date()));
+                      return;
+                  }
+                  String key = prefs.getString("key", "");
+                  if (key.isEmpty()) { say("Please save your Gemini key first."); return; }
+                  text.setText("Thinking about: " + said);
+                  new Thread(() -> {
+                      String reply = ask(said, key);
+                      runOnUiThread(() -> { if (!isDestroyed()) say(reply); });
+                  }).start();
+              }
+
+              private String ask(String said, String key) {
+                  try {
+                      JSONObject part = new JSONObject().put("text",
+                          "You are Mars Jarvis. Answer in plain text, under 90 words. " + said);
+                      JSONObject body = new JSONObject().put("contents", new JSONArray().put(
+                          new JSONObject().put("parts", new JSONArray().put(part))));
+                      HttpURLConnection c = (HttpURLConnection) new URL(
+                          "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent").openConnection();
+                      c.setRequestMethod("POST");
+                      c.setConnectTimeout(15000);
+                      c.setReadTimeout(30000);
+                      c.setDoOutput(true);
+                      c.setRequestProperty("Content-Type", "application/json");
+                      c.setRequestProperty("x-goog-api-key", key);
+                      try (OutputStream out = c.getOutputStream()) { out.write(body.toString().getBytes("UTF-8")); }
+                      int code = c.getResponseCode();
+                      if (code != 200) return "AI error " + code;
+                      StringBuilder all = new StringBuilder();
+                      try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                          String line;
+                          while ((line = in.readLine()) != null) all.append(line);
+                      }
+                      return new JSONObject(all.toString()).getJSONArray("candidates").getJSONObject(0)
+                          .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
+                          .getString("text").replace("*", "").trim();
+                  } catch (Exception e) {
+                      return "I could not reach the AI. Check your internet.";
+                  }
               }
 
               @Override
@@ -125,10 +245,6 @@ jobs:
               }
           }
           EOF
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
