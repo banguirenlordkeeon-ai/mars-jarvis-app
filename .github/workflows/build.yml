@@ -1,0 +1,139 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/mars/jarvis
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'MarsJarvis'
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.mars.jarvis'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.mars.jarvis'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              </queries>
+              <application android:label="Mars Jarvis" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/mars/jarvis/MainActivity.java <<'EOF'
+          package com.mars.jarvis;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.speech.*;
+          import android.speech.tts.TextToSpeech;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.text.DateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private TextView text;
+              private SpeechRecognizer ears;
+              private TextToSpeech voice;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setGravity(Gravity.CENTER);
+                  page.setPadding(48, 48, 48, 48);
+                  text = new TextView(this);
+                  text.setTextSize(22);
+                  text.setGravity(Gravity.CENTER);
+                  text.setText("Mars Jarvis");
+                  Button talk = new Button(this);
+                  talk.setText("Tap to talk");
+                  page.addView(text);
+                  page.addView(talk);
+                  setContentView(page);
+
+                  voice = new TextToSpeech(this, status -> {});
+                  ears = SpeechRecognizer.createSpeechRecognizer(this);
+                  ears.setRecognitionListener(new RecognitionListener() {
+                      public void onReadyForSpeech(Bundle b) { text.setText("Listening..."); }
+                      public void onResults(Bundle b) {
+                          ArrayList<String> words = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                          if (words != null && !words.isEmpty()) answer(words.get(0));
+                      }
+                      public void onError(int code) { text.setText("I didn't catch that (error " + code + ")"); }
+                      public void onBeginningOfSpeech() {}
+                      public void onRmsChanged(float v) {}
+                      public void onBufferReceived(byte[] b) {}
+                      public void onEndOfSpeech() {}
+                      public void onPartialResults(Bundle b) {}
+                      public void onEvent(int type, Bundle b) {}
+                  });
+
+                  talk.setOnClickListener(v -> {
+                      if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
+                          requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1);
+                          return;
+                      }
+                      voice.stop();
+                      Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                      ears.startListening(i);
+                  });
+              }
+
+              private void answer(String said) {
+                  String reply = said.toLowerCase().contains("time")
+                      ? "It is " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date())
+                      : "You said: " + said;
+                  text.setText(reply);
+                  voice.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "reply");
+              }
+
+              @Override
+              protected void onDestroy() {
+                  ears.destroy();
+                  voice.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mars-jarvis
+          path: app/build/outputs/apk/debug/app-debug.apk
