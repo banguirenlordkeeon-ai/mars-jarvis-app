@@ -392,6 +392,7 @@ jobs:
               }
           }
           EOF
+      - run: python3 patch.py      
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.9'
