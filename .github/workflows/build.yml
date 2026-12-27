@@ -8,28 +8,27 @@ jobs:
     env:
       SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
       - name: Signing key
         run: |
-          if [ ${#SIGNING_PASSWORD} -lt 16 ]; then echo "::error::SIGNING_PASSWORD needs 16+ characters"; exit 1; fi
           if [ -f signing.enc ]; then
             openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in signing.enc -out jarvis.keystore -pass env:SIGNING_PASSWORD
           else
-            keytool -genkeypair -keystore jarvis.keystore -storepass:env SIGNING_PASSWORD -alias jarvis -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mars Jarvis"
-            openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in jarvis.keystore -out signing.enc -pass env:SIGNING_PASSWORD
-            git config user.name github-actions
-            git config user.email actions@github.com
-            git add signing.enc
-            git commit -m "Add encrypted signing key"
-            git push
+            echo "::error::signing.enc is missing"; exit 1
           fi
       - name: Create app files
         run: |
-          mkdir -p app/src/main/java/com/mars/jarvis
+          J=app/src/main/java/com/mars/jarvis
+          mkdir -p $J app/src/main/assets
+          curl -fsSLo m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q m.zip
+          mv vosk-model-small-en-us-0.15 app/src/main/assets/model
+          echo 1 > app/src/main/assets/model/uuid
+          echo "android.useAndroidX=true" > gradle.properties
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -43,28 +42,33 @@ jobs:
               compileSdk 35
               defaultConfig {
                   applicationId 'com.mars.jarvis'
-                  minSdk 26
+                  minSdk 30
                   targetSdk 34
-                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '3') as int)
-                  versionName '3.0'
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '4') as int)
+                  versionName '4.0'
               }
-              signingConfigs {
-                  debug {
-                      storeFile rootProject.file('jarvis.keystore')
-                      storePassword System.getenv('SIGNING_PASSWORD')
-                      keyAlias 'jarvis'
-                      keyPassword System.getenv('SIGNING_PASSWORD')
-                  }
-              }
+              signingConfigs { debug {
+                  storeFile rootProject.file('jarvis.keystore')
+                  storePassword System.getenv('SIGNING_PASSWORD')
+                  keyAlias 'jarvis'
+                  keyPassword System.getenv('SIGNING_PASSWORD')
+              } }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.RECORD_AUDIO"/>
               <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
               <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
               <queries>
-                  <intent><action android:name="android.speech.RecognitionService"/></intent>
                   <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
                   <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
               </queries>
@@ -75,322 +79,287 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <service android:name=".JarvisService" android:exported="false" android:foregroundServiceType="microphone"/>
               </application>
           </manifest>
           EOF
-          cat > app/src/main/java/com/mars/jarvis/MainActivity.java <<'EOF'
+          cat > $J/MainActivity.java <<'EOF'
           package com.mars.jarvis;
-
           import android.app.*;
           import android.content.*;
-          import android.content.pm.ResolveInfo;
-          import android.graphics.*;
-          import android.graphics.drawable.*;
-          import android.hardware.camera2.CameraManager;
-          import android.media.AudioManager;
-          import android.os.*;
-          import android.provider.*;
-          import android.speech.*;
-          import android.speech.tts.*;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
           import android.text.InputType;
-          import android.view.*;
           import android.widget.*;
-          import java.io.*;
-          import java.net.*;
-          import java.text.DateFormat;
-          import java.util.*;
-          import java.util.regex.*;
-          import org.json.*;
 
           public class MainActivity extends Activity {
-              private final int cyan = Color.rgb(96, 214, 255);
-              private final Handler loop = new Handler(Looper.getMainLooper());
-              private TextView text;
-              private SpeechRecognizer ears;
-              private TextToSpeech voice;
-              private SharedPreferences prefs;
-              private AlertDialog window;
-              private boolean listening, busy, handsFree, needName;
-              private String history = "";
+              private LinearLayout page;
+              private boolean stopped;
 
-              private final Runnable tick = new Runnable() {
-                  public void run() {
-                      if (handsFree && !listening && !busy && !voice.isSpeaking() && (window == null || !window.isShowing())) listen(true);
-                      loop.postDelayed(this, 900);
-                  }
-              };
-
-              private GradientDrawable glass(int alpha) {
+              private GradientDrawable glass() {
                   GradientDrawable g = new GradientDrawable();
-                  g.setColor(Color.argb(alpha, 40, 110, 170));
-                  g.setCornerRadius(40);
+                  g.setColor(Color.argb(60, 40, 110, 170));
+                  g.setCornerRadius(36);
                   g.setStroke(2, Color.argb(170, 96, 214, 255));
                   return g;
               }
 
-              private Button button(LinearLayout page, String label) {
+              private Button button(String label, Runnable action) {
                   Button b = new Button(this);
                   b.setText(label);
-                  b.setTextColor(cyan);
-                  b.setBackground(glass(70));
-                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
-                  p.topMargin = 18;
-                  page.addView(b, p);
+                  b.setTextColor(Color.rgb(96, 214, 255));
+                  b.setBackground(glass());
+                  b.setOnClickListener(v -> action.run());
+                  page.addView(b);
                   return b;
               }
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  prefs = getSharedPreferences("jarvis", MODE_PRIVATE);
-                  LinearLayout page = new LinearLayout(this);
+                  page = new LinearLayout(this);
                   page.setOrientation(LinearLayout.VERTICAL);
-                  page.setGravity(Gravity.CENTER_HORIZONTAL);
-                  page.setPadding(48, 72, 48, 48);
+                  page.setPadding(36, 60, 36, 36);
                   page.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                       new int[]{Color.rgb(8, 34, 64), Color.rgb(2, 6, 16)}));
-
                   TextClock clock = new TextClock(this);
-                  clock.setTextSize(30);
-                  clock.setTextColor(cyan);
-                  page.addView(clock, new LinearLayout.LayoutParams(-2, -2));
-
-                  View orb = new View(this) {
-                      final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-                      protected void onDraw(Canvas c) {
-                          float x = getWidth() / 2f, y = getHeight() / 2f, r = Math.min(x, y) - 12;
-                          float t = (SystemClock.uptimeMillis() % 6000) * 0.06f;
-                          p.setStyle(Paint.Style.FILL);
-                          p.setShader(new RadialGradient(x, y, r * 0.55f, new int[]{Color.WHITE, cyan, Color.TRANSPARENT}, null, Shader.TileMode.CLAMP));
-                          c.drawCircle(x, y, r * 0.55f, p);
-                          p.setShader(null);
-                          p.setStyle(Paint.Style.STROKE);
-                          p.setColor(cyan);
-                          p.setStrokeWidth(6);
-                          float s = r * 0.76f;
-                          for (int i = 0; i < 3; i++) {
-                              c.drawArc(x - r, y - r, x + r, y + r, t + i * 120, 75, false, p);
-                              c.drawArc(x - s, y - s, x + s, y + s, -t * 2 + i * 120, 40, false, p);
-                          }
-                          postInvalidateOnAnimation();
-                      }
-                  };
-                  page.addView(orb, new LinearLayout.LayoutParams(430, 430));
-
-                  text = new TextView(this);
-                  text.setTextSize(18);
-                  text.setTextColor(Color.WHITE);
-                  text.setGravity(Gravity.CENTER);
-                  text.setPadding(30, 30, 30, 30);
-                  text.setText("Good day, sir. Mars Jarvis online.");
-                  ScrollView panel = new ScrollView(this);
-                  panel.setBackground(glass(45));
-                  panel.addView(text);
-                  page.addView(panel, new LinearLayout.LayoutParams(-1, 0, 1));
-
-                  Button talk = button(page, "Tap to talk");
-                  Button free = button(page, "Hands-free: off");
-                  Button keys = button(page, "AI key");
-                  setContentView(page);
-
-                  talk.setOnClickListener(v -> { voice.stop(); ears.cancel(); listen(false); });
-                  free.setOnClickListener(v -> {
-                      handsFree = !handsFree;
-                      free.setText(handsFree ? "Hands-free: on (say Jarvis)" : "Hands-free: off");
-                      if (handsFree) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                      else { getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); ears.cancel(); listening = false; }
+                  clock.setTextSize(28);
+                  clock.setTextColor(Color.rgb(96, 214, 255));
+                  page.addView(clock);
+                  TextView chat = new TextView(this);
+                  chat.setTextColor(Color.WHITE);
+                  chat.setTextSize(16);
+                  chat.setPadding(28, 28, 28, 28);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackground(glass());
+                  scroll.addView(chat);
+                  page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  EditText input = new EditText(this);
+                  input.setHint("Type a command");
+                  input.setTextColor(Color.WHITE);
+                  input.setHintTextColor(Color.GRAY);
+                  page.addView(input);
+                  button("Send", () -> {
+                      String t = input.getText().toString().trim();
+                      if (t.isEmpty()) return;
+                      input.setText("");
+                      run(t);
                   });
-                  keys.setOnClickListener(v -> {
+                  button("Start listening", () -> { stopped = false; run(null); });
+                  button("Stop", () -> { stopped = true; stopService(new Intent(this, JarvisService.class)); });
+                  button("AI key", () -> {
                       EditText key = new EditText(this);
-                      key.setHint("Gemini or Grok key");
                       key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                      new AlertDialog.Builder(this).setTitle("AI key").setView(key).setPositiveButton("Save", (d, w) -> {
-                          String value = key.getText().toString().trim();
-                          if (!value.isEmpty()) prefs.edit().putString("key", value).remove("grok_key").apply();
-                      }).setNegativeButton("Cancel", null).show();
+                      new AlertDialog.Builder(this).setTitle("Gemini or Grok key").setView(key).setPositiveButton("Save", (d, w) -> {
+                          String k = key.getText().toString().trim();
+                          if (!k.isEmpty()) getSharedPreferences("jarvis", 0).edit().putString("key", k).remove("grok_key").apply();
+                      }).show();
                   });
-
-                  voice = new TextToSpeech(this, status -> {
-                      if (status != TextToSpeech.SUCCESS) return;
-                      voice.setLanguage(Locale.UK);
-                      voice.setPitch(0.7f);
-                      voice.setSpeechRate(0.95f);
-                      try {
-                          for (Voice v : voice.getVoices())
-                              if (v.getName().contains("en-gb-x-rjs")) { voice.setVoice(v); break; }
-                      } catch (Exception ignored) {}
-                  });
-                  ears = SpeechRecognizer.createSpeechRecognizer(this);
-                  ears.setRecognitionListener(new RecognitionListener() {
-                      public void onReadyForSpeech(Bundle b) { if (!needName) text.setText("Listening..."); }
-                      public void onResults(Bundle b) {
-                          listening = false;
-                          ArrayList<String> words = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                          if (words == null || words.isEmpty()) return;
-                          String said = words.get(0);
-                          if (!needName || said.toLowerCase(Locale.US).contains("jarvis")) hear(said);
-                      }
-                      public void onError(int code) {
-                          listening = false;
-                          if (!needName) text.setText("I didn't catch that, sir.");
-                      }
-                      public void onBeginningOfSpeech() {}
-                      public void onRmsChanged(float v) {}
-                      public void onBufferReceived(byte[] b) {}
-                      public void onEndOfSpeech() {}
-                      public void onPartialResults(Bundle b) {}
-                      public void onEvent(int type, Bundle b) {}
-                  });
+                  if (!Settings.canDrawOverlays(this)) button("Allow opening apps from background", () ->
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+                  setContentView(page);
+                  JarvisService.screen = () -> {
+                      chat.setText(JarvisService.log);
+                      scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+                  };
+                  JarvisService.screen.run();
+                  requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"}, 1);
               }
 
-              private void listen(boolean wake) {
-                  if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
-                      handsFree = false;
-                      requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1);
-                      return;
-                  }
-                  needName = wake;
-                  listening = true;
-                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                  ears.startListening(i);
+              private void run(String command) {
+                  if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) return;
+                  startForegroundService(new Intent(this, JarvisService.class).putExtra("cmd", command));
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (!stopped) run(null);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  JarvisService.screen = null;
+                  super.onDestroy();
+              }
+          }
+          EOF
+          cat > $J/JarvisService.java <<'EOF'
+          package com.mars.jarvis;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.*;
+          import android.speech.tts.*;
+          import java.io.*;
+          import java.net.*;
+          import java.text.DateFormat;
+          import java.util.*;
+          import java.util.regex.*;
+          import org.json.*;
+          import org.vosk.*;
+          import org.vosk.android.*;
+
+          public class JarvisService extends Service implements RecognitionListener {
+              static String log = "Jarvis: Good day, sir. Say \"Jarvis\" then your command.\n";
+              static Runnable screen;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private TextToSpeech voice;
+              private SpeechService ears;
+              private long awake;
+              private boolean dead;
+
+              @Override
+              public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                      new NotificationChannel("j", "Jarvis listening", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  startForeground(1, new Notification.Builder(this, "j").setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Mars Jarvis is listening").setContentIntent(open).build(),
+                      ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  voice = new TextToSpeech(this, s -> {
+                      if (s != TextToSpeech.SUCCESS) return;
+                      voice.setLanguage(Locale.UK);
+                      voice.setPitch(0.7f);
+                      try {
+                          for (Voice v : voice.getVoices())
+                              if (v.getName().contains("en-gb-x-rjs")) voice.setVoice(v);
+                      } catch (Exception ignored) {}
+                      voice.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                          public void onStart(String id) {}
+                          public void onDone(String id) { resume(); }
+                          public void onError(String id) { resume(); }
+                      });
+                  });
+                  StorageService.unpack(this, "model", "model", model -> {
+                      if (dead) return;
+                      try {
+                          ears = new SpeechService(new Recognizer(model, 16000f), 16000f);
+                          ears.startListening(this);
+                      } catch (IOException e) { note("Jarvis: The microphone failed."); }
+                  }, e -> note("Jarvis: The voice model failed to load."));
+              }
+
+              @Override
+              public int onStartCommand(Intent i, int flags, int id) {
+                  String cmd = i == null ? null : i.getStringExtra("cmd");
+                  if (cmd != null) handle(cmd);
+                  return START_NOT_STICKY;
+              }
+
+              private void resume() {
+                  main.postDelayed(() -> {
+                      if (ears != null && !voice.isSpeaking()) { ears.reset(); ears.setPause(false); awake = awake > 0 ? System.currentTimeMillis() + 8000 : 0; }
+                  }, 300);
+              }
+
+              private void note(String line) {
+                  log += line + "\n";
+                  if (log.length() > 6000) log = log.substring(log.length() - 6000);
+                  if (screen != null) screen.run();
               }
 
               private void say(String reply) {
-                  text.setText(reply);
-                  voice.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "reply");
+                  note("Jarvis: " + reply);
+                  if (ears != null) ears.setPause(true);
+                  if (voice.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "r") != TextToSpeech.SUCCESS) resume();
               }
 
-              private boolean openApp(String name) {
-                  Intent m = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-                  String found = null;
-                  for (ResolveInfo r : getPackageManager().queryIntentActivities(m, 0)) {
-                      String label = r.loadLabel(getPackageManager()).toString().toLowerCase(Locale.US);
-                      if (label.equals(name)) { found = r.activityInfo.packageName; break; }
-                      if (found == null && label.contains(name)) found = r.activityInfo.packageName;
-                  }
-                  if (found == null) return false;
-                  startActivity(getPackageManager().getLaunchIntentForPackage(found));
-                  return true;
-              }
-
-              private void hear(String said) {
-                  String low = said.toLowerCase(Locale.US).replaceFirst("^(hey )?jarvis[, ]*", "").trim();
-                  if (low.isEmpty()) { say("Yes, sir?"); return; }
+              @Override
+              public void onResult(String json) {
                   try {
-                      Matcher m;
-                      if (low.equals("time") || low.contains("what time is it")) {
+                      String said = new JSONObject(json).optString("text").trim();
+                      if (said.isEmpty()) return;
+                      Matcher m = Pattern.compile("\\b(jarvis|jervis|travis)\\b(.*)").matcher(said);
+                      if (m.find()) said = m.group(2).trim();
+                      else if (System.currentTimeMillis() > awake) return;
+                      if (said.isEmpty()) { awake = System.currentTimeMillis() + 8000; say("Yes, sir?"); return; }
+                      awake = 0;
+                      handle(said);
+                  } catch (JSONException ignored) {}
+              }
+              public void onPartialResult(String s) {}
+              public void onFinalResult(String s) {}
+              public void onTimeout() {}
+              public void onError(Exception e) { note("Jarvis: Listening stopped. Tap Stop, then Start."); }
+
+              private void go(Intent i) { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+
+              private void handle(String said) {
+                  note("You: " + said);
+                  String low = said.toLowerCase(Locale.US).replaceFirst("^(hey )?jarvis[, ]*", "");
+                  String[] words = {"one","two","three","four","five","six","seven","eight","nine","ten"};
+                  for (int n = 0; n < words.length; n++) low = low.replaceAll("\\b" + words[n] + "\\b", "" + (n + 1));
+                  try {
+                      Matcher m = Pattern.compile("timer for (\\d+) (second|minute|hour)").matcher(low);
+                      if (low.contains("what time") || low.equals("time")) {
                           say("It is " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date()) + ", sir.");
-                      } else if (low.contains("flashlight") || low.contains("torch")) {
-                          CameraManager cam = (CameraManager) getSystemService(CAMERA_SERVICE);
-                          boolean on = !low.contains("off");
-                          cam.setTorchMode(cam.getCameraIdList()[0], on);
-                          say(on ? "Light on." : "Light off.");
+                      } else if (low.contains("flashlight") || low.contains("flash light") || low.contains("torch")) {
+                          CameraManager cam = getSystemService(CameraManager.class);
+                          cam.setTorchMode(cam.getCameraIdList()[0], !low.contains("off"));
+                          say("Done, sir.");
                       } else if (low.startsWith("volume")) {
-                          ((AudioManager) getSystemService(AUDIO_SERVICE)).adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                          getSystemService(AudioManager.class).adjustStreamVolume(AudioManager.STREAM_MUSIC,
                               low.contains("down") ? AudioManager.ADJUST_LOWER : AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
                           say("Done, sir.");
-                      } else if ((m = Pattern.compile("timer for (\\d+) (second|minute|hour)").matcher(low)).find()) {
+                      } else if (m.find()) {
                           int unit = m.group(2).equals("hour") ? 3600 : m.group(2).equals("minute") ? 60 : 1;
-                          startActivity(new Intent(AlarmClock.ACTION_SET_TIMER)
-                              .putExtra(AlarmClock.EXTRA_LENGTH, Integer.parseInt(m.group(1)) * unit)
+                          go(new Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, Integer.parseInt(m.group(1)) * unit)
                               .putExtra(AlarmClock.EXTRA_SKIP_UI, true));
-                          say("Timer started.");
+                          say("Timer requested, sir.");
                       } else if (low.startsWith("open ")) {
-                          String name = low.substring(5);
-                          say(openApp(name) ? "Opening " + name + "." : "I could not find " + name + ", sir.");
+                          String name = low.substring(5).replace(" ", "");
+                          Intent apps = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                          for (ResolveInfo r : getPackageManager().queryIntentActivities(apps, 0)) {
+                              if (r.loadLabel(getPackageManager()).toString().toLowerCase(Locale.US).replace(" ", "").contains(name)) {
+                                  go(getPackageManager().getLaunchIntentForPackage(r.activityInfo.packageName));
+                                  say("Opening it, sir.");
+                                  return;
+                              }
+                          }
+                          say("I could not find that app, sir.");
                       } else if (low.startsWith("play ")) {
-                          startActivity(new Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
-                              .putExtra(SearchManager.QUERY, low.substring(5)));
+                          go(new Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).putExtra(SearchManager.QUERY, low.substring(5)));
                           say("Very good, sir.");
-                      } else if (low.equals("close window")) {
-                          if (window != null) window.dismiss();
-                          say("Closed.");
-                      } else if ((m = Pattern.compile("^(?:create|generate|make|draw|show)(?: me)?(?: an?)? (?:image|picture|photo) of (.+)").matcher(low)).find()) {
-                          picture(m.group(1));
-                      } else if ((m = Pattern.compile("^(?:show|open|create)(?: me)?(?: a)? (?:window|information|info)(?: window)? (?:about|on|of) (.+)").matcher(low)).find()) {
-                          think(said, m.group(1));
+                      } else if (low.matches("(create|make|generate|draw)( me)?( an?)? (image|picture) of .+")) {
+                          go(new Intent(Intent.ACTION_VIEW, Uri.parse("https://image.pollinations.ai/prompt/"
+                              + Uri.encode(low.substring(low.indexOf(" of ") + 4)) + "?safe=true")));
+                          say("Opening your image, sir.");
                       } else {
-                          think(said, null);
+                          SharedPreferences p = getSharedPreferences("jarvis", 0);
+                          String key = p.getString("grok_key", p.getString("key", ""));
+                          if (key.isEmpty()) { say("Please save your AI key first, sir."); return; }
+                          String recent = log.substring(Math.max(0, log.length() - 1500));
+                          new Thread(() -> {
+                              String reply = ask("You are Mars Jarvis, a calm British butler AI. Call the user sir. Plain text, under 80 words. Recent chat:\n" + recent, key);
+                              main.post(() -> { if (!dead) say(reply); });
+                          }).start();
                       }
                   } catch (Exception e) {
                       say("I could not do that on this phone, sir.");
                   }
               }
 
-              private void show(String title, View content) {
-                  if (window != null) window.dismiss();
-                  ScrollView box = new ScrollView(this);
-                  box.setPadding(40, 20, 40, 20);
-                  box.addView(content);
-                  window = new AlertDialog.Builder(this).setTitle(title).setView(box).setPositiveButton("Close", null).show();
-                  GradientDrawable back = glass(235);
-                  back.setColor(Color.argb(235, 8, 30, 55));
-                  window.getWindow().setBackgroundDrawable(back);
-              }
-
-              private void think(String said, String topic) {
-                  String key = prefs.getString("grok_key", prefs.getString("key", ""));
-                  if (key.isEmpty()) { say("Please save your AI key first, sir."); return; }
-                  busy = true;
-                  text.setText("One moment, sir...");
-                  String prompt = "You are Mars Jarvis, a calm, witty British butler AI. Call the user sir. Plain text only. "
-                      + (topic == null ? "Answer in under 80 words.\nEarlier: " + history + "\nUser: " + said
-                                       : "Write a short briefing, under 200 words, about " + topic);
-                  new Thread(() -> {
-                      String reply = ask(prompt, key);
-                      runOnUiThread(() -> {
-                          busy = false;
-                          if (isDestroyed() || isFinishing()) return;
-                          history = history + " User: " + said + " Jarvis: " + reply;
-                          if (history.length() > 1500) history = history.substring(history.length() - 1500);
-                          if (topic == null) { say(reply); return; }
-                          TextView info = new TextView(this);
-                          info.setTextSize(17);
-                          info.setTextColor(Color.WHITE);
-                          info.setText(reply);
-                          show(topic, info);
-                          say("Your window, sir.");
-                      });
-                  }).start();
-              }
-
-              private void picture(String topic) {
-                  busy = true;
-                  say("Creating your image, sir.");
-                  new Thread(() -> {
-                      Bitmap found = null;
-                      try {
-                          HttpURLConnection c = (HttpURLConnection) new URL("https://image.pollinations.ai/prompt/"
-                              + URLEncoder.encode(topic, "UTF-8").replace("+", "%20") + "?safe=true").openConnection();
-                          c.setConnectTimeout(15000);
-                          c.setReadTimeout(90000);
-                          try (InputStream in = c.getInputStream()) { found = BitmapFactory.decodeStream(in); }
-                      } catch (Exception ignored) {}
-                      Bitmap image = found;
-                      runOnUiThread(() -> {
-                          busy = false;
-                          if (isDestroyed() || isFinishing()) return;
-                          if (image == null) { say("The image service did not answer, sir."); return; }
-                          ImageView view = new ImageView(this);
-                          view.setImageBitmap(image);
-                          view.setAdjustViewBounds(true);
-                          show(topic, view);
-                      });
-                  }).start();
-              }
-
               private String ask(String prompt, String key) {
                   try {
                       boolean grok = key.startsWith("xai-");
+                      JSONObject msg = new JSONObject();
                       JSONObject body = grok
-                          ? new JSONObject().put("model", "grok-4.3").put("messages", new JSONArray().put(
-                              new JSONObject().put("role", "user").put("content", prompt)))
-                          : new JSONObject().put("contents", new JSONArray().put(new JSONObject().put("parts",
-                              new JSONArray().put(new JSONObject().put("text", prompt)))));
+                          ? new JSONObject().put("model", "grok-4.3").put("messages", new JSONArray().put(msg.put("role", "user").put("content", prompt)))
+                          : new JSONObject().put("contents", new JSONArray().put(msg.put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))));
                       HttpURLConnection c = (HttpURLConnection) new URL(grok ? "https://api.x.ai/v1/chat/completions"
                           : "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent").openConnection();
-                      c.setRequestMethod("POST");
                       c.setConnectTimeout(15000);
                       c.setReadTimeout(60000);
                       c.setDoOutput(true);
@@ -404,44 +373,30 @@ jobs:
                           String line;
                           while ((line = in.readLine()) != null) all.append(line);
                       }
-                      JSONObject json = new JSONObject(all.toString());
+                      JSONObject j = new JSONObject(all.toString());
                       String answer = grok
-                          ? json.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-                          : json.getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
-                              .getJSONArray("parts").getJSONObject(0).getString("text");
-                      return answer.replace("*", "").replace("#", "").trim();
+                          ? j.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+                          : j.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
+                      return answer.replace("*", "").trim();
                   } catch (Exception e) {
                       return "I could not reach the AI, sir.";
                   }
               }
 
               @Override
-              protected void onResume() {
-                  super.onResume();
-                  loop.post(tick);
-              }
-
-              @Override
-              protected void onPause() {
-                  loop.removeCallbacks(tick);
-                  ears.cancel();
-                  listening = false;
-                  super.onPause();
-              }
-
-              @Override
-              protected void onDestroy() {
-                  ears.destroy();
+              public void onDestroy() {
+                  dead = true;
+                  if (ears != null) { ears.stop(); ears.shutdown(); }
                   voice.shutdown();
                   super.onDestroy();
               }
           }
           EOF
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.9'
       - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: mars-jarvis
           path: app/build/outputs/apk/debug/app-debug.apk
