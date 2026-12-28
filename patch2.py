@@ -131,3 +131,4 @@ edit(S, '    private String ask(', r'''    private void status(String line) {
     }
 
     private String ask(''')
+edit(S, 'Collections.singletonList(', 'java.util.Arrays.asList(')
